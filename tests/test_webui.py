@@ -8,7 +8,6 @@ selecteur de fichiers : impossible d'importer une photo.
 
 import json
 import os
-import socket
 import threading
 import urllib.error
 import urllib.request
