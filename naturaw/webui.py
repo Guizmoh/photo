@@ -18,7 +18,7 @@ import webbrowser
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from . import __version__
 from .deblur import DeblurParams
@@ -32,10 +32,70 @@ from .rawio import RAW_EXTENSIONS, IMAGE_EXTENSIONS, default_output_name
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PAGE = os.path.join(HERE, "web", "index.html")
+# dossier ou atterrissent les photos deposees dans la fenetre
+UPLOAD_DIR = os.path.join(os.path.expanduser("~"), ".cache", "naturaw", "recues")
+# sortie par defaut pour ces photos-la : leur "original" est un fichier
+# temporaire, ecrire a cote n'aurait pas de sens
+DEFAULT_OUTPUT = os.path.join(os.path.expanduser("~"), "naturaw")
+MAX_UPLOAD = 2 * 1024 * 1024 * 1024        # 2 Go par fichier
 
 _JOBS: Dict[str, Dict[str, Any]] = {}
 _LOCK = threading.Lock()
+_last_folder = ""
 PREVIEW_DIR = os.path.join(os.path.expanduser("~"), ".cache", "naturaw", "apercus")
+
+
+def _tidy_uploads(max_age_days: float = 7.0) -> None:
+    """Efface les copies recues il y a plus d'une semaine.
+
+    Une photo deposee dans la fenetre est copiee sur le disque : sans menage,
+    le dossier de travail grossirait indefiniment.
+    """
+    if not os.path.isdir(UPLOAD_DIR):
+        return
+    limit = time.time() - max_age_days * 86400
+    for name in os.listdir(UPLOAD_DIR):
+        path = os.path.join(UPLOAD_DIR, name)
+        try:
+            if os.path.isfile(path) and os.path.getmtime(path) < limit:
+                os.unlink(path)
+        except OSError:
+            pass
+
+
+def _remember_folder(path: str) -> None:
+    """Retient le dernier dossier visite, pour rouvrir la page au bon endroit."""
+    global _last_folder
+    _last_folder = path
+
+
+def quick_folders() -> list:
+    """Dossiers ou se trouvent le plus souvent les photos, s'ils existent."""
+    home = os.path.expanduser("~")
+    candidates = [("Accueil", home)]
+    for name in ("Pictures", "Images", "Photos", "Desktop", "Bureau",
+                 "Downloads", "Telechargements", "Téléchargements"):
+        path = os.path.join(home, name)
+        if os.path.isdir(path):
+            label = {"Pictures": "Images", "Desktop": "Bureau",
+                     "Downloads": "Telechargements"}.get(name, name)
+            candidates.append((label, path))
+    # supports amovibles (cartes memoire) sur Linux et macOS
+    for root in ("/Volumes", "/media", os.path.join("/run/media", os.environ.get("USER", ""))):
+        try:
+            for entry in sorted(os.listdir(root))[:6]:
+                full = os.path.join(root, entry)
+                if os.path.isdir(full):
+                    candidates.append((entry, full))
+        except OSError:
+            continue
+    seen, out = set(), []
+    for label, path in candidates:
+        real = os.path.abspath(path)
+        if real not in seen and os.path.isdir(real):
+            seen.add(real)
+            out.append({"nom": label, "chemin": real})
+    return out[:8]
 
 
 def _settings_from_payload(p: Dict[str, Any]) -> Settings:
@@ -219,7 +279,10 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/defauts":
             self._json({
                 "version": __version__,
-                "dossier": os.path.expanduser("~"),
+                "dossier": _last_folder or os.path.expanduser("~"),
+                "raccourcis": quick_folders(),
+                "sortie_defaut": DEFAULT_OUTPUT,
+                "extensions": sorted(RAW_EXTENSIONS | IMAGE_EXTENSIONS),
                 "debruitage": list(PRESETS),
                 "denoise": asdict(DenoiseParams()),
                 "deblur": asdict(DeblurParams()),
@@ -247,6 +310,7 @@ class Handler(BaseHTTPRequestHandler):
             except PermissionError:
                 self._json({"erreur": "acces refuse"}, 403)
                 return
+            _remember_folder(d)
             self._json({"dossier": d, "parent": os.path.dirname(d) or d,
                         "dossiers": dirs, "fichiers": files})
             return
@@ -266,8 +330,56 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     # ------------------------------------------------------------------ POST
+    def _receive_file(self) -> None:
+        """Recoit une photo deposee dans la fenetre (corps = octets du fichier).
+
+        Le navigateur ne donne jamais le chemin d'un fichier depose, pour des
+        raisons de securite : on en recoit donc le contenu, que l'on ecrit
+        dans un dossier de travail. C'est la seule facon d'accepter le
+        glisser-deposer et le selecteur de fichiers du systeme.
+        """
+        name = unquote(self.headers.get("X-Nom-Fichier", "") or "")
+        name = os.path.basename(name.replace("\\", "/"))
+        ext = os.path.splitext(name)[1].lower()
+        if not name or ext not in (RAW_EXTENSIONS | IMAGE_EXTENSIONS):
+            self._json({"erreur": f"format non pris en charge : {name or '?'}"}, 400)
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > MAX_UPLOAD:
+            self._json({"erreur": "fichier vide ou trop volumineux"}, 400)
+            return
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+        target = os.path.join(UPLOAD_DIR, name)
+        base, suffix = os.path.splitext(target)
+        n = 2
+        while os.path.exists(target):
+            target = f"{base}-{n}{suffix}"
+            n += 1
+        remaining = length
+        try:
+            with open(target, "wb") as fh:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(1 << 20, remaining))
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    remaining -= len(chunk)
+        except OSError as exc:
+            self._json({"erreur": f"ecriture impossible : {exc}"}, 500)
+            return
+        if remaining > 0:
+            os.unlink(target)
+            self._json({"erreur": "transfert interrompu"}, 400)
+            return
+        self._json({"chemin": target, "nom": os.path.basename(target),
+                    "taille": os.path.getsize(target),
+                    "raw": ext in RAW_EXTENSIONS})
+
     def do_POST(self) -> None:
         u = urlparse(self.path)
+        if u.path == "/api/televerser":
+            self._receive_file()
+            return
         length = int(self.headers.get("Content-Length") or 0)
         try:
             payload = json.loads(self.rfile.read(length) or b"{}")
@@ -312,8 +424,11 @@ def serve(port: int = 8731, open_browser: bool = True) -> int:
     except OSError as exc:
         print(f"Impossible d'ouvrir le port {port} : {exc}")
         return 1
+    _tidy_uploads()
     url = f"http://127.0.0.1:{port}/"
     print(f"naturaw {__version__} - interface locale sur {url}")
+    print("Glissez vos photos dans la fenetre, ou ouvrez un dossier de cet")
+    print(f"ordinateur. Les photos deposees ressortent dans {DEFAULT_OUTPUT}.")
     print("(Ctrl+C pour arreter ; le serveur n'ecoute que sur cette machine.)")
     if open_browser:
         threading.Thread(target=lambda: (time.sleep(0.6), webbrowser.open(url)),

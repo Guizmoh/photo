@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>naturaw</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%233c6e57'/%3E%3Ccircle cx='16' cy='17' r='7' fill='none' stroke='white' stroke-width='2.5'/%3E%3Crect x='9' y='7' width='8' height='3.5' rx='1.2' fill='white'/%3E%3C/svg%3E">
 <style>
   :root{
     --bg:#f6f5f3; --panel:#ffffff; --ink:#1b1b1d; --muted:#6b6b72;
@@ -67,12 +68,28 @@
   .cmp .lab{position:absolute;bottom:6px;font-size:11px;background:rgba(0,0,0,.55);
        color:#fff;padding:2px 6px;border-radius:4px}
   .hint{font-size:12.5px;color:var(--muted);margin-top:8px}
+  .drop{border:2px dashed var(--line);border-radius:var(--radius);padding:18px 14px;
+        text-align:center;background:var(--bg);transition:border-color .15s,background .15s}
+  .drop.over{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,var(--bg))}
+  .drop strong{display:block;font-size:15px;margin-bottom:4px}
+  .drop button{width:auto;margin-top:10px;padding:9px 18px}
+  .chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+  .chips button{width:auto;flex:0 0 auto;font-size:13px;padding:5px 10px;
+        background:transparent;color:var(--ink);border:1px solid var(--line);font-weight:500}
+  .chips button:hover{border-color:var(--accent);color:var(--accent)}
+  .veil{position:fixed;inset:0;background:rgba(0,0,0,.55);color:#fff;display:none;
+        align-items:center;justify-content:center;font-size:22px;z-index:50;
+        pointer-events:none;text-align:center;padding:40px}
+  .veil.on{display:flex}
+  .err{color:#b3261e;font-size:12.5px;margin-top:6px}
+  @media (prefers-color-scheme: dark){ .err{color:#f2b8b5} }
   .warn{color:var(--warn)}
   details{margin-top:10px}
   summary{cursor:pointer;font-size:13px;color:var(--muted)}
 </style>
 </head>
 <body>
+<div class="veil" id="veil">Déposez vos photos pour les ajouter</div>
 <header>
   <h1>naturaw</h1>
   <span class="sub" id="ver">débruitage naturel · déflou de bougé · redressement</span>
@@ -81,10 +98,19 @@
 <main>
   <section>
     <h2>Photos</h2>
-    <div class="row">
+    <div class="drop" id="drop">
+      <strong>Glissez vos photos ici</strong>
+      <span class="sub">RAW (CR2, CR3, NEF, ARW, RAF, DNG…), JPEG, TIFF, PNG</span>
+      <button id="pick">Choisir des photos…</button>
+      <input type="file" id="picker" multiple hidden>
+    </div>
+    <div class="hint">…ou ouvrez un dossier de cet ordinateur :</div>
+    <div class="chips" id="raccourcis"></div>
+    <div class="row" style="margin-top:8px">
       <input id="dir" placeholder="chemin du dossier" style="flex:4">
       <button class="ghost fit" id="go">Ouvrir</button>
     </div>
+    <div class="err" id="direrr" hidden></div>
     <div class="row" style="margin-top:8px">
       <button class="ghost" id="up">⬆ Dossier parent</button>
       <button class="ghost" id="all">Tout cocher</button>
@@ -97,6 +123,7 @@
     <h2 style="margin-top:16px">Sortie</h2>
     <label>Dossier de sortie <span class="sub">(vide = à côté des originaux)</span></label>
     <input id="out" placeholder="">
+    <div class="hint" id="dest"></div>
     <div class="grid2">
       <div><label>Format</label>
         <select id="format">
@@ -231,14 +258,19 @@
 
 <script>
 const $ = id => document.getElementById(id);
-let files = [], dirNow = "";
+let files = [], recus = [], dirNow = "", sortieDefaut = "";
 
 const fmtSize = n => n > 1e6 ? (n/1048576).toFixed(1)+" Mo" : Math.round(n/1024)+" Ko";
 
 async function browse(dir){
-  const r = await fetch("/api/parcourir?dir="+encodeURIComponent(dir));
-  const d = await r.json();
-  if(d.erreur){ $("status").textContent = d.erreur; return; }
+  $("direrr").hidden = true;
+  if(!dir || !dir.trim()){ showDirError("Indiquez un dossier, ou glissez vos photos ci-dessus."); return; }
+  let d;
+  try{
+    const r = await fetch("/api/parcourir?dir="+encodeURIComponent(dir.trim()));
+    d = await r.json();
+  }catch(e){ showDirError("Le service local ne répond pas ("+e+")."); return; }
+  if(d.erreur){ showDirError(d.erreur); return; }
   dirNow = d.dossier; $("dir").value = d.dossier;
   $("dirs").innerHTML = d.dossiers.length ? "" : '<div class="item sub">aucun sous-dossier</div>';
   d.dossiers.forEach(name => {
@@ -252,24 +284,105 @@ async function browse(dir){
   renderFiles();
 }
 
+function showDirError(msg){
+  const el = $("direrr"); el.textContent = msg; el.hidden = false;
+}
+
+// ---- photos déposées ou choisies dans le sélecteur du système ----------
+// Un navigateur ne révèle jamais le chemin d'un fichier déposé : on en envoie
+// donc le contenu au service local, qui l'écrit dans un dossier de travail.
+async function sendOne(file){
+  const r = await fetch("/api/televerser", {
+    method: "POST",
+    headers: {"X-Nom-Fichier": encodeURIComponent(file.name)},
+    body: file
+  });
+  return r.json();
+}
+
+async function addFiles(list){
+  const arr = Array.from(list || []);
+  if(!arr.length) return;
+  let done = 0, refusés = [];
+  for(const f of arr){
+    $("count").textContent = "Ajout de "+f.name+" ("+(done+1)+"/"+arr.length+")…";
+    try{
+      const res = await sendOne(f);
+      if(res.erreur){ refusés.push(f.name); }
+      else{
+        recus = recus.filter(x => x.chemin !== res.chemin);
+        recus.push({...res, chemin: res.chemin, coche: true, recu: true});
+      }
+    }catch(e){ refusés.push(f.name); }
+    done++;
+    renderFiles();
+  }
+  if(!$("out").value && sortieDefaut){ $("out").value = sortieDefaut; }
+  if(refusés.length) showDirError("Non pris en charge : "+refusés.join(", "));
+}
+
+function dropItems(dt){
+  // un dossier déposé : on parcourt son contenu
+  const entries = [];
+  if(dt.items){
+    for(const it of dt.items){
+      const e = it.webkitGetAsEntry ? it.webkitGetAsEntry() : null;
+      if(e) entries.push(e);
+    }
+  }
+  if(!entries.length){ addFiles(dt.files); return; }
+  const out = [];
+  let pending = 0, finished = false;
+  const done = () => { if(finished && pending === 0) addFiles(out); };
+  const walk = entry => {
+    if(entry.isFile){
+      pending++;
+      entry.file(f => { out.push(f); pending--; done(); }, () => { pending--; done(); });
+    }else if(entry.isDirectory){
+      pending++;
+      entry.createReader().readEntries(list => {
+        list.forEach(walk); pending--; done();
+      }, () => { pending--; done(); });
+    }
+  };
+  entries.forEach(walk);
+  finished = true; done();
+}
+
+function toutes(){ return recus.concat(files); }
+
 function renderFiles(){
   const box = $("files"); box.innerHTML = "";
-  if(!files.length) box.innerHTML = '<div class="item sub">aucune photo reconnue ici</div>';
-  files.forEach((f,i) => {
+  const liste = toutes();
+  if(!liste.length) box.innerHTML = '<div class="item sub">aucune photo ici : glissez-en, ou ouvrez un autre dossier</div>';
+  liste.forEach(f => {
     const el = document.createElement("div");
     el.className = "item";
     el.innerHTML = '<input type="checkbox" '+(f.coche?"checked":"")+'>'+
-      '<span>'+f.nom+'</span><span class="tag">'+(f.raw?"RAW · ":"")+fmtSize(f.taille)+'</span>';
-    el.querySelector("input").onchange = e => { files[i].coche = e.target.checked; updateCount(); };
+      '<span>'+(f.recu?"⬆ ":"")+f.nom+'</span><span class="tag">'+
+      (f.raw?"RAW · ":"")+fmtSize(f.taille)+'</span>';
+    el.querySelector("input").onchange = e => { f.coche = e.target.checked; updateCount(); };
     box.appendChild(el);
   });
   updateCount();
 }
+function majDestination(){
+  const out = $("out").value.trim();
+  const aRecues = recus.some(f => f.coche);
+  $("dest").textContent = out
+    ? "Les fichiers traités iront dans " + out
+    : (aRecues ? "Les photos déposées iront dans " + (sortieDefaut || "votre dossier personnel")
+               : "Les fichiers traités seront écrits à côté des originaux.");
+}
+
 function updateCount(){
-  const n = files.filter(f=>f.coche).length;
-  $("count").textContent = n ? n+" photo(s) sélectionnée(s) sur "+files.length
-                             : (files.length+" photo(s), aucune sélectionnée");
+  const liste = toutes();
+  const n = liste.filter(f=>f.coche).length;
+  $("count").textContent = n ? n+" photo(s) sélectionnée(s) sur "+liste.length
+                             : (liste.length ? liste.length+" photo(s), aucune sélectionnée"
+                                             : "Aucune photo. Glissez-en dans la fenêtre.");
   $("run").disabled = n === 0; $("preview").disabled = n === 0;
+  majDestination();
 }
 
 function reglages(){
@@ -291,7 +404,7 @@ function reglages(){
 }
 
 async function start(url){
-  const sel = files.filter(f=>f.coche).map(f=>f.chemin);
+  const sel = toutes().filter(f=>f.coche).map(f=>f.chemin);
   $("run").disabled = $("preview").disabled = true;
   $("log").hidden = false; $("log").textContent = "";
   const r = await fetch(url, {method:"POST", headers:{"Content-Type":"application/json"},
@@ -356,18 +469,41 @@ slider("cmpZoom", "handleZoom");
                  : id==="contraste_local" ? (v/100).toFixed(1) : (v/100).toFixed(2);
   $(id).oninput = e => $(out).textContent = fmt(+e.target.value);
 });
+$("out").oninput = majDestination;
+$("pick").onclick = () => $("picker").click();
+$("picker").onchange = e => { addFiles(e.target.files); e.target.value = ""; };
+let overCount = 0;
+addEventListener("dragenter", e => { e.preventDefault(); overCount++; $("veil").classList.add("on"); });
+addEventListener("dragover", e => { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; });
+addEventListener("dragleave", e => { if(--overCount <= 0){ overCount = 0; $("veil").classList.remove("on"); } });
+addEventListener("drop", e => {
+  e.preventDefault(); overCount = 0; $("veil").classList.remove("on");
+  $("drop").classList.remove("over");
+  dropItems(e.dataTransfer);
+});
+$("drop").addEventListener("dragover", () => $("drop").classList.add("over"));
+$("drop").addEventListener("dragleave", () => $("drop").classList.remove("over"));
 $("go").onclick = () => browse($("dir").value);
 $("dir").onkeydown = e => { if(e.key==="Enter") browse($("dir").value); };
 $("up").onclick = () => browse(dirNow+"/..");
-$("all").onclick = () => { files.forEach(f=>f.coche=true); renderFiles(); };
-$("none").onclick = () => { files.forEach(f=>f.coche=false); renderFiles(); };
+$("all").onclick = () => { toutes().forEach(f=>f.coche=true); renderFiles(); };
+$("none").onclick = () => { toutes().forEach(f=>f.coche=false); renderFiles(); };
 $("run").onclick = () => start("/api/traiter");
 $("preview").onclick = () => start("/api/apercu");
 
 fetch("/api/defauts").then(r=>r.json()).then(d=>{
   $("ver").textContent = "v"+d.version+" · débruitage naturel · déflou de bougé · redressement";
+  sortieDefaut = d.sortie_defaut || "";
+  if(d.extensions) $("picker").accept = d.extensions.join(",");
+  const box = $("raccourcis");
+  (d.raccourcis||[]).forEach(r => {
+    const b = document.createElement("button");
+    b.textContent = r.nom; b.title = r.chemin;
+    b.onclick = () => browse(r.chemin);
+    box.appendChild(b);
+  });
   browse(d.dossier);
-});
+}).catch(e => showDirError("Le service local ne répond pas : relancez « naturaw --interface »."));
 </script>
 </body>
 </html>
